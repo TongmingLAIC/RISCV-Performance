@@ -1,0 +1,10 @@
+{
+  "profile": "standard",
+  "devices": [
+    {
+      "id": "QEMU-RV64",
+      "transport": "qemu",
+      "guest_dir": "../.work/rvemu"
+    }
+  ]
+}

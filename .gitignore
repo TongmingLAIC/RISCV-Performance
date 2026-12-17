@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+*.egg-info/
+*.whl
+.pytest_cache/
+.ruff_cache/
+.coverage
+build/
+dist/
+tmp/
+output/
+.upstream/
+.work/
+.runs/
+site/
+local/
+*.local.json
+*.local.env
+
+# Keep archived lab results out of source releases if restored here.
+/examples/k1-ats.md
+/docs/validation.md

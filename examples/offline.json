@@ -1,0 +1,17 @@
+{
+  "devices": [
+    {
+      "id": "K3-01",
+      "platform": "k3",
+      "transport": "none",
+      "isa": {
+        "mode": "offline",
+        "group": "rv64i-I",
+        "env_file": "../.upstream/zhiyuan-testing-framework/Zhiyuan_RV_ISA_Testing/local/k3.env",
+        "build": true,
+        "prepare": true,
+        "instructions": ["add"]
+      }
+    }
+  ]
+}

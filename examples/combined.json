@@ -1,0 +1,16 @@
+{
+  "profile": "standard",
+  "devices": [
+    {
+      "id": "K3-01",
+      "transport": "ssh",
+      "host": "lab-k3",
+      "platform": "k3",
+      "isa": {
+        "mode": "evidence",
+        "group": "rv64-309",
+        "evidence": "../local/k3-evidence"
+      }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "profile": "standard",
+  "devices": [
+    {"id": "K1-01", "transport": "ssh", "host": "lab-k1", "platform": "k1"},
+    {"id": "K3-01", "transport": "ssh", "host": "lab-k3", "platform": "k3", "isa": {"group": "rv64-309"}},
+    {"id": "DP1000-01", "transport": "ssh", "host": "lab-dp1000", "platform": "dp1000", "isa": {"group": "rv64-309"}}
+  ]
+}

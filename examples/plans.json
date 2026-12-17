@@ -1,0 +1,8 @@
+{
+  "profile": "quick",
+  "devices": [
+    {"id": "K1", "transport": "none", "platform": "k1"},
+    {"id": "K3", "transport": "none", "platform": "k3", "isa": {"group": "rv64-309"}},
+    {"id": "UR-DP1000", "transport": "none", "platform": "dp1000", "isa": {"group": "rv64-309"}}
+  ]
+}

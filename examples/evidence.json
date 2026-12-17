@@ -1,0 +1,14 @@
+{
+  "devices": [
+    {
+      "id": "K3-01",
+      "platform": "k3",
+      "transport": "none",
+      "isa": {
+        "mode": "evidence",
+        "group": "rv64-309",
+        "evidence": "../local/k3-evidence"
+      }
+    }
+  ]
+}

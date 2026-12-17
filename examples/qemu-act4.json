@@ -1,0 +1,16 @@
+{
+  "profile": "standard",
+  "devices": [
+    {
+      "id": "QEMU-RV64",
+      "transport": "qemu",
+      "guest_dir": "../.work/rvemu",
+      "isa": {
+        "mode": "simulator",
+        "simulator_dir": "../.work/act4",
+        "per_test": 30,
+        "deadline": 600
+      }
+    }
+  ]
+}
