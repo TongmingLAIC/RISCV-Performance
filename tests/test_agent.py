@@ -91,6 +91,20 @@ class BatchTests(TestCase):
             self.batch(stress_seconds=900)
             self.assertEqual(measure.call_args.args[2].stress_seconds, 900)
 
+    def test_cpu_affinity_and_architecture_groups_are_reported_and_checked(self):
+        _, data = self.measured()
+        board = data["devices"][0]
+        board["info"].update(cpu_allowed="0-7", cpu_online="0-15", cpu_groups=[
+            {"marchid": "0x101", "online": "0-7", "allowed": "0-7"},
+            {"marchid": "0x102", "online": "8-15", "allowed": ""},
+        ])
+        for text in (html_report(data), markdown_report(data)):
+            self.assertIn("会话允许 CPU", text)
+            self.assertIn("marchid 0x102 · 本会话不可用", text)
+        for attr, value in [("cpu_allowed", "8-15"), ("cpu_groups", []), ("cpu_online", "0-7")]:
+            previous = board | {"info": board["info"] | {attr: value}}
+            self.assertFalse(agent._comparable(board, previous, "standard", "standard"))
+
     def test_platform_mismatch_stops_load_and_jtag(self):
         d = Device("JTAG", "k3", host="private", isa=ISA("hardware"))
         for model in ("qemu", "k1", "dp1000"):

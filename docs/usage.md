@@ -4,9 +4,9 @@
 
 [项目首页](../README.md) · [中文介绍](../README.zh-CN.md) · [开发测试与复现](testing.md)
 
-## 在 K1 实板运行智远官方向量测试
+## 在 K1 和 K3 实板运行智远官方向量测试
 
-已准备好的工作区只需运行 `.\rvperf.ps1 ats --ssh lab-k1`。该命令通过 SSH 运行智远 Damo RV ATS，默认执行全部 8 个套件的 221 个用例，每例 1,000 次迭代。完成后自动校验并更新本地站点 `site/index.html`。只测基础向量时追加 `--suite vx`。本命令无需 JTAG。
+已准备好的工作区可通过 SSH 运行智远 Damo RV ATS。K1 沿用 `.\rvperf.ps1 ats --ssh lab-k1`，K3 使用 `.\rvperf.ps1 ats --ssh lab-k3 --platform k3`。省略 `--platform` 时按 K1 核验。默认设备代号分别为 `K1-01` 和 `K3-01`。默认执行全部 8 个套件的 221 个用例，每例 1,000 次迭代。完成后自动校验并更新本地站点 `site/index.html`。只测基础向量时追加 `--suite vx`。本命令无需 JTAG。
 
 新控制端先配置普通账号的可信 SSH 别名和非交互登录。Windows x64 需要 Git for Windows、OpenSSH 及带 pip 的 Python 3.10+。在项目根目录执行以下命令，示例别名请替换为获准使用的板卡。
 
@@ -14,9 +14,10 @@
 .\rvperf.ps1 setup --ats
 python tools/prepare_ats.py --download
 .\rvperf.ps1 ats --ssh lab-k1 --id K1-01
+.\rvperf.ps1 ats --ssh lab-k3 --platform k3 --bundle
 ```
 
-Linux 控制端安装 Bash、Git、GNU Make、GNU 常用工具、OpenSSH 和可静态链接 RVV 及相应扩展的 `riscv64-linux-gnu-g++` 后，依次执行 `python3 -m rvperf setup --ats` 和 `python3 -m rvperf ats --ssh lab-k1`。两种控制端都在本地交叉编译，目标 K1 无需开发包。板端需要 Linux 声明 V 扩展、Bash、GNU 常用工具、可执行且空间足够的 `/tmp`。
+Linux 控制端安装 Bash、Git、GNU Make、GNU 常用工具、OpenSSH 和可静态链接 RVV 及相应扩展的 `riscv64-linux-gnu-g++` 后，依次执行 `python3 -m rvperf setup --ats` 和 `python3 -m rvperf ats --ssh lab-k3 --platform k3`。两种控制端都在本地交叉编译，目标板无需开发包。板端需要 Linux 声明 V 扩展、Bash、GNU 常用工具、可执行且空间足够的 `/tmp`。
 
 智远判定有用例失败时，报告仍会发布，Agent 返回 1。异常、超时或缺失记录返回 2。详见[原生入口与复测](lab-guide.md#智远-ats-向量套件)和[判定规则](methodology.md#智远-ats-判定)。
 
@@ -104,6 +105,48 @@ python3 -m rvperf run -c lab.local.json --profile extended --stress-seconds 1800
 
 重复采样适用于 CPU、访存、系统调用、文件和 STREAM。实际资源按目标可用核数和内存下调。`--stress-seconds` 接受 1 至 86400 秒，只覆盖压力阶段。长时间测试前请确认设备散热和空闲窗口。
 
+## CPU 范围与可选的 lmbench 头文件
+
+`inspect` 和报告会显示 Linux 在线 CPU 编号、会话允许调度的 CPU 编号，以及可识别的 `marchid` 分组。允许范围只说明调度权限，不代表每个 CPU 都实际运行过测试。Agent 不修改绑核设置。
+
+如果板上缺少 RPC 开发头文件，可把已校验的 `libtirpc-dev-1.3.5-r0.apk` 放在控制端 `--sources` 目录顶层，和 `lmbench/` 并列。已按[开发指南](testing.md)准备 QEMU 的工作区可以复用本地缓存。
+
+```powershell
+Copy-Item -LiteralPath .work/rvemu/libtirpc-dev-1.3.5-r0.apk -Destination .upstream/
+.\rvperf.ps1 run --ssh lab-k3 --platform k3 --id K3-01 --profile standard --auto-retest --bundle
+```
+
+只在缺少系统头文件且需要编译 lmbench 时读取此包。Agent 核验与 `tools/alpine-rv64.sha256` 一致的固定摘要，仅取出指定头文件用于临时编译，结束后清理。无需安装软件，也不会复制动态库。如果首轮已完成，可以按下文使用 `--retest-from` 补测。没有头文件或开发包时仍保留跳过原因。
+
+## 自动补测与多轮分析
+
+以下命令使用标准档，首轮采样 3 次。Agent 对需要复核的 Linux 项目追加一次补测，多轮项目在补测时各采样 5 次。请将 `lab-k1` 替换为实验室的 SSH 别名。
+
+```bash
+python -m rvperf run --ssh lab-k1 --id K1-01 --profile standard --samples 3 --auto-retest --retest-samples 5 --cv-threshold 10 --bundle
+```
+
+- `--samples` 和 `--retest-samples` 各接受 1 至 30 的整数。前者默认沿用所选档位，后者默认 5。重复采样只适用于 CPU、内存、系统调用与管道、文件、STREAM。CoreMark 性能测试始终配套运行正确性自检。
+- `--auto-retest` 选取失败、执行异常、阶段超时或任一指标变异系数达到阈值的项目。阈值默认 10%，用 `--cv-threshold` 设置大于 0 且不超过 100 的百分数。单次采样不判断波动。补测最多追加一次。
+- 默认不追加负载。首轮会话中断、记录不完整或触发温度保护时不会自动追加负载。当前环境缺失依赖的跳过项留待修复后再测。程序不自动安装系统软件。
+- 补测只针对 Linux 测试，支持 SSH、本机及 QEMU。智远 ATS、ACT4 和 JTAG 不参与自动补测。请把无 Linux 连接的目标和独占 JTAG 任务放到其他批次。
+
+### 修复环境后单独补测
+
+使用可信的私有原始批次目录。将 `BATCH_ID` 替换为首次运行输出的批次号，沿用原设备 ID、档位和压力时长。确认 SSH 别名仍连接原来的开发板。
+
+```bash
+python -m rvperf run --ssh lab-k1 --id K1-01 --profile standard --retest-from .runs/BATCH_ID --retest-samples 7 --bundle
+```
+
+Agent 核验原始证据，重新探测当前设备，校对平台、内核、编译器和负载条件，再从原始输出恢复首轮结果。除异常和波动项目外，此模式还会复查可重试的跳过项，例如安装 RPC 开发头文件后的 lmbench。只运行选中的 Linux 项目，不运行存档中的脚本。原批次保持不变，本次另存一份包含首轮批次号和补测对照的新报告。
+
+历史补测使用默认的 ISA 计划模式。设备清单里只保留需要补测的设备，不能与 `--auto-retest`、`--samples` 或 `--baseline` 同用。请始终引用含首轮测量日志的原批次。只有公开报告时，可以离线阅读或打包，不能通过它发起补测。
+
+### 如何看结果
+
+在网页的「补测对照」中查看触发原因和前后状态，在「性能与负载」中展开指标查看各轮样本。首轮和补测独立统计，原有失败与跳过记录保留。补测成功不会消除首轮硬失败，补测出现新的失败或错误也会影响退出码。变异系数达到阈值只提示波动。
+
 ## 报告发布和回归比较
 
 `run` 自动写入 `site/`，直接打开 `site/index.html` 即可浏览。静态文件无需 CDN、数据库或后台服务。每个批次包含 `index.html`、`report.json`、`report.md`、`metrics.csv` 和 `SHA256SUMS`。打印按钮支持导出当前设备的 PDF。`site/catalog.json` 可供其他系统读取。
@@ -135,6 +178,19 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory site
 
 若存在多类问题，执行异常优先于测试失败。自动化系统要区分“任务成功结束”和“所有项目通过”，可以启用 `--strict` 并读取 `report.json`。
 
+## 离线交付 ZIP
+
+`run`、`ats` 和 `publish` 均支持在末尾加 `--bundle`，默认输出 `output/RISCV-Performance-BATCH_ID.zip`。也可用 `--bundle output/review.zip` 指定新文件名。打包不会覆盖已有文件，遇到同名文件时可以直接从刚生成的公开报告另行打包，无需重新运行测试。
+
+```bash
+python -m rvperf bundle site/runs/BATCH_ID -o output/review.zip
+
+# 也可在按开发测试指南导出并核对 PDF 后，显式附加该文件
+python -m rvperf bundle site/runs/BATCH_ID -o output/with-pdf.zip --pdf output/pdf/report.pdf
+```
+
+打包前核验公开批次，只收录 `index.html`、`report.md`、`report.json`、`metrics.csv`、`README.txt` 和覆盖全部交付内容的 `SHA256SUMS`。可选 PDF 作为 `report.pdf` 收录。附件按原样复制，请确认内容、设备和批次正确。解压后打开 `index.html` 即可离线查看当前批次，历史索引仍在原站点。可用 `python -m rvperf verify 解压目录` 核验。
+
 ## 项目结构
 
 - `rvperf/agent.py` 负责任务编排、设备隔离、结论和基线。
@@ -142,6 +198,7 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory site
 - `rvperf/zhiyuan.py` 对接智远统一命令和证据格式，`rvperf/simulator.py` 仅处理独立的 QEMU ACT4 验证。
 - `rvperf/linux.py`、`rvperf/payload/` 负责探测、SSH 传输和目标端 C 测试。
 - `rvperf/results.py` 汇总状态、原始样本、统计数据与计时有效性。
+- `rvperf/retest.py` 选择补测项目并复核历史测量，`rvperf/bundle.py` 处理离线打包。
 - `rvperf/artifacts.py`、`rvperf/publish.py`、`rvperf/report.py` 负责校验和发布。
 - `examples/`、`tools/`、`tests/` 包含清单、可选模拟工具和回归测试。
 

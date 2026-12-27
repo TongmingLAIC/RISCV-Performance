@@ -54,6 +54,23 @@ python -m rvperf run -c examples/qemu.json
 
 `tools/prepare_qemu.py` 从 [Alpine 3.22 riscv64](https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/) 下载锁定的 Linux、BusyBox 和编译工具，核验 `tools/alpine-rv64.sha256`。`--clang` 为可选附加层，核验 `tools/alpine-clang.sha256`，用于交叉编译器调用测试。默认镜像不接外部网络，不挂载宿主磁盘，每次引导均从内存开始。
 
+### 验证补测、统计和交付
+
+以下测试使用合成日志和临时目录，无需联网或接入实板。POSIX shell 可用时会额外检查生成脚本的分项调度、跳过和热保护逻辑。
+
+```bash
+python -m unittest tests.test_select_cases tests.test_retest tests.test_retest_report tests.test_bundle -v
+```
+
+完成上面的 QEMU 准备后可运行以下命令。为便于观察自动补测，这里把波动阈值调低到 0.1%。实际触发项目取决于每次采样，模拟结果只用于验证流程。
+
+```bash
+python -m rvperf run --qemu --profile quick --samples 3 --auto-retest --cv-threshold 0.1 --retest-samples 3 --bundle
+python -m rvperf run --qemu --profile quick --retest-from .runs/BATCH_ID --bundle
+```
+
+第二行的 `BATCH_ID` 使用第一行生成的私有批次号。检查新报告中 `devices[].retest` 的触发原因、实际项目及样本数。解压 ZIP 后用 `python -m rvperf verify 解压目录` 校验，确认没有原始脚本或连接日志。
+
 ### 增加 ACT4 自检与 Sail 参考
 
 该路径独立于厂商平台，使用临时 QEMU 注册表。需要完整的智远子模块。Windows 还需要 7-Zip，用于从已校验的 [QEMU Windows 安装包](https://qemu.weilnetz.de/w64/) 提取独立可执行文件和固件。脚本不会运行系统安装程序。按顺序执行下面的命令。

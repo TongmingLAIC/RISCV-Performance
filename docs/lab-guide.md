@@ -14,13 +14,15 @@
 
 ## 智远 ATS 向量套件
 
-在 Windows x64 或 Linux 控制端执行 [K1 准备命令](usage.md#在-k1-实板运行智远官方向量测试)。`setup --ats` 将[智远 isa_ui_fixed_v0.2](https://gitee.com/dongshan-community/zhiyuan-testing-framework/tree/6f213f3388f53a550c29eeaa6d51c20e7b592db1) 和 [Damo RV ATS](https://github.com/XUANTIE-RV/damo-rv-ats/tree/71772632b209242489d89809423774a3ca32607a) 放入独立的 `.upstream/zhiyuan-ats`。原来的 ACT4 工作区可照常使用。
+在 Windows x64 或 Linux 控制端执行 [K1 和 K3 准备命令](usage.md#在-k1-和-k3-实板运行智远官方向量测试)。`setup --ats` 将[智远 isa_ui_fixed_v0.2](https://gitee.com/dongshan-community/zhiyuan-testing-framework/tree/6f213f3388f53a550c29eeaa6d51c20e7b592db1) 和 [Damo RV ATS](https://github.com/XUANTIE-RV/damo-rv-ats/tree/71772632b209242489d89809423774a3ca32607a) 放入独立的 `.upstream/zhiyuan-ats`。原来的 ACT4 工作区可照常使用。
 
 ```powershell
 .\rvperf.ps1 ats --ssh lab-k1
 .\rvperf.ps1 ats --ssh lab-k1 --suite zvbb --suite zvbc --seed 1 --runtime 1000
+.\rvperf.ps1 ats --ssh lab-k3 --platform k3 --bundle
 ```
 
+- K3 复用智远 SSH 入口配套的 Linux 用户态脚本。上游把该脚本放在 `platforms/k1` 目录中。Agent 在构建前核对平台和向量扩展，传输前再核验设备树。K3 专用的 JTAG 裸机流程另行配置。
 - 默认选择全部 8 个套件。可多次指定 `--suite`，可用值为 `vx`、`zvbb`、`zvbc`、`zvkg`、`zvkned`、`zvknh`、`zvksed`、`zvksh`。默认单例超时 60 秒，板端总时限 1,800 秒，可调整 `--timeout` 和 `--deadline`。
 - Agent 校验固定版本的全部向量源码、CLI 和板端脚本，按各套件 Makefile 的 CXXFLAGS 交叉编译静态 ELF。Windows 工具链存放在 `.work/ats-compiler`，包含 Clang、LLD、GNU Make、RV64 头文件和静态库。首次准备后可用 `python tools/prepare_ats.py` 离线核验。构建缓存位于 `.work/ats-cache`。
 - Agent 将所选源码、Makefile 和预编译目标放入独立目录，调用原版 `tools/damo-rv-ats suites`、`run --all --no-clean --board …`。SSH 和 SCP 使用智远提供的传输钩子，保留控制端主机密钥检查。上传后在板端验证 ELF 和脚本摘要，按上游方式重设脚本的输入输出目录，执行 `XUANTIE-RV/platforms/k1/run-ats.sh`。任务结束清理本次临时目录。
