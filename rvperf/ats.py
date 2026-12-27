@@ -1,4 +1,4 @@
-"""Run pinned Zhiyuan Damo RV ATS through its upstream CLI and K1 board runner."""
+"""Run pinned Zhiyuan Damo RV ATS through its SSH CLI on RV64 Linux."""
 from __future__ import annotations
 
 import csv
@@ -18,7 +18,9 @@ from .ats_parse import HEADER, parse_summary
 from .common import Problem, dumps, execute, file_digest, record, utc, write
 from .zhiyuan import _bash, _keyvals, _verified_files
 
+# This upstream runner launches Linux ELFs. The K3-specific JTAG scripts are bare-metal only.
 RUNNER = "XUANTIE-RV/platforms/k1/run-ats.sh"
+PLATFORMS = ("k1", "k3")
 CLI = "tools/damo-rv-ats"
 TEMP_NAME = re.compile(r"/tmp/rvperf\.[a-zA-Z0-9]{8}")
 
@@ -90,10 +92,15 @@ def _environment():
 
 
 def _workspace(device, hashes, byte_count):
+    if device.platform not in PLATFORMS:
+        raise Problem("不支持的 ATS 目标平台")
     manifest = "".join(f"{sha}  {name}\n" for name, sha in hashes.items())
     script = r"""set -eu
 umask 077
-test "$(uname -m)" = riscv64 && grep -aq 'spacemit,k1' /proc/device-tree/compatible || exit 40
+test "$(uname -m)" = riscv64 || exit 40
+dt=/sys/firmware/devicetree/base/compatible
+test -r "$dt" || dt=/proc/device-tree/compatible
+tr '\000' '\n' < "$dt" | grep -Eq '^spacemit,@PLATFORM@(x)?([._-].*)?$' || exit 40
 for t in bash sha256sum tar gzip timeout sed awk find grep; do command -v "$t" >/dev/null || exit 41; done
 test "$(df -Pk /tmp | awk 'END {print $4}')" -ge @FREE@ || exit 42
 test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge @FREE@ || exit 42
@@ -111,13 +118,14 @@ cat > "$dir/expected.sha256" <<'HASHES'
 trap - EXIT
 printf '%s\n' "$dir"
 """
-    proc = linux.call(device, script.replace("@FREE@", str(byte_count * 2 // 1024 + 262144))
+    proc = linux.call(device, script.replace("@PLATFORM@", device.platform)
+                      .replace("@FREE@", str(byte_count * 2 // 1024 + 262144))
                       .replace("@HASHES@", manifest), 30)
     if proc.code or not TEMP_NAME.fullmatch(proc.out.strip()):
-        raise Problem({40: "执行前 K1 身份核验失败", 41: "板端缺少 ATS 必需工具",
+        raise Problem({40: f"执行前 {device.platform.upper()} 身份核验失败", 41: "板端缺少 ATS 必需工具",
                        42: "板端临时空间或内存不足", 43: "板端热区达到 85 °C，未运行",
                        44: "板端 /tmp 禁止执行测试程序"}.get(
-                           proc.code, "无法建立独立的 K1 临时目录"))
+                           proc.code, "无法建立独立的 ATS 临时目录"))
     return proc.out.strip()
 
 
@@ -185,6 +193,7 @@ def _run_cli(device, isa, expected, folder, hashes, logs, params, toolchain):
             write(logs / "remote.txt", remote)
             args = ["run", "--source", "src", "--all", "--no-clean", "--evidence", "evidence",
                     "--board", host, "--board-user", user, "--board-port", port, "--board-dir", remote,
+                    "--board-runner", RUNNER,
                     "--board-runtime", env["RVP_RUNTIME"], "--board-seed", env["RVP_SEED"],
                     "--board-timeout", env["RVP_TIMEOUT"], "--toolchain",
                     "clang" if toolchain else "gcc"]
@@ -280,8 +289,8 @@ def _notes(result, info):
 
 def run(*, device, sources, runs, suites=(), runtime=1000, seed=1, timeout=60, deadline=1800,
         toolchain=None, cache=Path(".work/ats-cache"), jobs=4):
-    if device.transport != "ssh" or device.platform != "k1" or ":" in device.host:
-        raise Problem("智远板端 ATS 需要 K1 的 SSH 别名或 IPv4 主机")
+    if device.transport != "ssh" or device.platform not in PLATFORMS or ":" in device.host:
+        raise Problem("智远板端 ATS 需要 K1 或 K3 的 SSH 别名或 IPv4 主机")
     for field, value, upper in (("runtime", runtime, 1000000), ("seed", seed, 2147483647),
                                 ("timeout", timeout, 3600), ("deadline", deadline, 86400), ("jobs", jobs, 12)):
         if type(value) is not int or not 1 <= value <= upper:
@@ -298,8 +307,8 @@ def run(*, device, sources, runs, suites=(), runtime=1000, seed=1, timeout=60, d
     directory = runs / token
     logs = directory / "raw" / device.id
     ats = {**parse_summary(HEADER, expected, runtime=runtime), **params, "revision": ats_sources.ATS_REV,
-           "runner_sha256": file_digest(isa / RUNNER)}
-    board = {"id": device.id, "kind": "linux", "platform": "k1", "status": "ERROR", "started": start,
+           "runner": RUNNER, "runner_sha256": file_digest(isa / RUNNER)}
+    board = {"id": device.id, "kind": "linux", "platform": device.platform, "status": "ERROR", "started": start,
              "info": {}, "errors": [], "notes": [], "tests": [], "counts": {}, "isa": {}, "parameters": {},
              "observations": {}, "ats": ats}
     data = {"schema": "rvperf.v1", "version": __version__, "id": token, "started": start, "profile": "ats",
@@ -309,12 +318,14 @@ def run(*, device, sources, runs, suites=(), runtime=1000, seed=1, timeout=60, d
         directory.mkdir(mode=0o700)
         logs.mkdir(parents=True)
         before = time.monotonic()
-        stage = "探测 K1"
+        stage = f"探测 {device.platform.upper()}"
         print(f"{device.id} · 智远 ATS · {token}", flush=True)
         try:
             info = board["info"] = linux.discover(device, logs)
-            if info["detected"] != "k1" or "v" not in info.get("isa", "").split("_")[0].removeprefix("rv64"):
-                raise Problem("未确认 K1 平台或内核未声明 V 扩展")
+            base = info.get("isa", "").split("_")[0]
+            if (info.get("arch") != "riscv64" or info["detected"] != device.platform
+                    or not base.startswith("rv64") or "v" not in base[4:]):
+                raise Problem(f"未确认 {device.platform.upper()} 平台或内核未声明 V 扩展")
             stage = "交叉编译"
             folder, spec, hashes = ats_build.build(isa, expected, toolchain, cache, jobs)
             ats["compiler"] = spec["compiler"]
@@ -324,6 +335,9 @@ def run(*, device, sources, runs, suites=(), runtime=1000, seed=1, timeout=60, d
             stage = "核验智远结果"
             ats.update(_results(logs / "evidence", expected, params, code))
             board["notes"] = _notes(ats, info)
+            if device.platform == "k3":
+                board["notes"].append("K3 通过 SSH 运行智远 Damo RV ATS 的 Linux 用户态用例，"
+                                      "复用上游 k1 目录的运行脚本。未执行 K3 专用的 JTAG 裸机流程。")
             board["status"] = ats["status"]
         except (Problem, OSError, ValueError, csv.Error) as exc:
             write(logs / "error.txt", traceback.format_exc())

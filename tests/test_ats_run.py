@@ -9,7 +9,8 @@ from unittest import TestCase, mock
 from rvperf import ats, cli
 from rvperf.artifacts import seal, verify
 from rvperf.ats_parse import HEADER
-from rvperf.common import Problem, read_json, write
+from rvperf.common import Problem, Process, read_json, write
+from rvperf.config import Device
 
 PLAN = {"vx": ["vadd.vi"]}
 PARAMS = {"runtime": 5, "seed": 19, "timeout": 8}
@@ -101,7 +102,7 @@ class AtsEvidenceTests(TestCase):
 
 
 class AtsCliTests(TestCase):
-    def exercise(self, verdict, info, exit_code):
+    def exercise(self, verdict, info, exit_code, *, platform=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src, site, runs = root / "sources", root / "site", root / "runs"
@@ -117,6 +118,8 @@ class AtsCliTests(TestCase):
                     "--runtime", "5", "--seed", "19", "--timeout", "8",
                     "--site", str(site), "--runs", str(runs), "--sources", str(src),
                     "--cache", str(root / "cache"), "--toolchain", str(root / "compiler")]
+            if platform:
+                args += ["--platform", platform]
             built = (root / "build", {"compiler": "gcc", "recipe": PRIVATE}, {"vx/vadd.vi.elf": "a" * 64})
             inventory = (src, {**PLAN, "zvbc": ["vclmul.vv"]})
             with (
@@ -145,6 +148,33 @@ class AtsCliTests(TestCase):
                 if path.is_file():
                     self.assertNotIn(PRIVATE.encode(), path.read_bytes(), path.name)
             return report["devices"][0]
+
+    def test_k3_uses_zhiyuan_linux_runner_and_preserves_platform(self):
+        board = self.exercise("PASS", INFO | {"detected": "k3"}, 0, platform="k3")
+        self.assertEqual(board["platform"], "k3")
+        self.assertEqual(board["status"], "PASS")
+        self.assertEqual(board["ats"]["runner"], ats.RUNNER)
+        self.assertIn("K3", " ".join(board["notes"]))
+        self.assertIn("JTAG", " ".join(board["notes"]))
+
+    def test_platform_mismatch_prevents_workload(self):
+        for declared, detected in [("k1", "k3"), ("k3", "k1"), ("k3", "generic")]:
+            board = self.exercise(None, INFO | {"detected": detected}, 2, platform=declared)
+            self.assertEqual(board["status"], "ERROR")
+            self.assertEqual(board["ats"]["counts"], {"NOT_RUN": 1})
+
+    def test_k3_workspace_rechecks_identity_before_deployment(self):
+        device = Device("K3-01", platform="k3", host=PRIVATE)
+        with mock.patch.object(ats.linux, "call", return_value=Process(40, "", "")) as call:
+            with self.assertRaisesRegex(Problem, "K3"):
+                ats._workspace(device, {}, 2000)
+            script = call.call_args.args[1]
+            self.assertIn("^spacemit,k3", script)
+            self.assertNotIn("spacemit,k1", script)
+            self.assertLess(script.index("^spacemit,k3"), script.index("mktemp"))
+            with self.assertRaises(Problem):
+                ats._workspace(Device("OTHER", platform="auto"), {}, 0)
+            call.assert_called_once()
 
     def test_publish_success_failure_and_incomplete_results(self):
         for verdict, status, code in [("PASS", "PASS", 0), ("FAIL", "FAIL", 1), ("NO_RESULT", "ERROR", 2)]:

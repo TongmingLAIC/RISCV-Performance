@@ -1,4 +1,4 @@
-"""Check Zhiyuan's K1 run-ats.sh summary against the selected ELF inventory."""
+"""Check Zhiyuan's Linux run-ats.sh summary against the selected ELF inventory."""
 
 from __future__ import annotations
 

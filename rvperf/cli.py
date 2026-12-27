@@ -7,8 +7,9 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, agent, config, linux, sources
+from . import __version__, agent, config, linux, retest, sources
 from .artifacts import verify
+from .bundle import bundle, check_output
 from .common import Problem, dumps
 from .publish import publish, separate
 from .zhiyuan import Framework
@@ -39,10 +40,11 @@ def parser():
     init.add_argument("--act4", action="store_true", help="同时初始化 ACT4 子模块")
     init.add_argument("--isa-only", action="store_true", help="跳过 CoreMark、STREAM、lmbench 下载")
     init.add_argument("--ats", action="store_true", help="单独准备智远 v0.2 与 Damo 向量子模块")
-    vector = sub.add_parser("ats", help="通过智远原生 SSH 入口实测 K1 并发布向量报告")
-    vector.add_argument("--ssh", required=True, help="K1 的非交互 SSH 别名")
+    vector = sub.add_parser("ats", help="通过智远 SSH 入口执行 K1 或 K3 的 Linux 向量测试")
+    vector.add_argument("--ssh", required=True, help="目标板的非交互 SSH 别名")
+    vector.add_argument("--platform", choices=("k1", "k3"), default="k1", help="待核验的平台，默认为 k1")
     vector.add_argument("--port", type=int)
-    vector.add_argument("--id", default="K1-01", help="报告中的公开设备代号")
+    vector.add_argument("--id", help="报告中的公开设备代号，默认 K1-01 或 K3-01")
     vector.add_argument("--sources", type=Path, default=Path(".upstream"))
     vector.add_argument("--runs", type=Path, default=Path(".runs"))
     vector.add_argument("--site", type=Path, default=Path("site"))
@@ -62,6 +64,13 @@ def parser():
     _devices(run)
     _root(run)
     run.add_argument("--profile", choices=config.PROFILES, help="覆盖清单档位")
+    run.add_argument("--samples", type=int, help="首轮多次采样项目的轮数，1–30")
+    follow = run.add_mutually_exclusive_group()
+    follow.add_argument("--auto-retest", action="store_true", help="首轮结束后自动补测一次失败或高波动项目")
+    follow.add_argument("--retest-from", type=Path, metavar="ARCHIVE",
+                        help="读取原私有批次，仅补测异常、高波动及可重试的跳过项目")
+    run.add_argument("--retest-samples", type=int, help="补测的重复采样轮数，1–30，默认 5")
+    run.add_argument("--cv-threshold", type=float, help="触发补测的变异系数百分比，默认 10")
     run.add_argument("--stress-seconds", type=int, help="覆盖压力测试持续时间，1–86400 秒")
     run.add_argument("--runs", type=Path, default=Path(".runs"), help="私有原始记录")
     run.add_argument("--site", type=Path, default=Path("site"), help="独立静态站点目录")
@@ -71,6 +80,13 @@ def parser():
     pub = sub.add_parser("publish", help="将已校验私有批次发布到静态目录")
     pub.add_argument("archive", type=Path)
     pub.add_argument("--site", type=Path, default=Path("site"))
+    for command in (run, vector, pub):
+        command.add_argument("--bundle", type=Path, metavar="OUTPUT.zip", nargs="?", const=True,
+                             help="发布后自动打包，省略文件名时写入 output/ 目录")
+    pack = sub.add_parser("bundle", help="校验并打包已有公开报告，不连接设备")
+    pack.add_argument("directory", type=Path, help="site/runs/ 下的单批次目录")
+    pack.add_argument("-o", "--output", type=Path, default=True, help="目标 ZIP 文件，默认写入 output/")
+    pack.add_argument("--pdf", type=Path, help="附加自行确认过的本批次 PDF")
     check_files = sub.add_parser("verify", help="核验一个公开或私有批次的文件名和 SHA-256")
     check_files.add_argument("directory", type=Path)
     return p
@@ -91,7 +107,23 @@ def selected(args):
     return config.inventory({"devices": [item]})
 
 
+def _bundle(directory, target, pdf=None):
+    if target is True:
+        target = Path("output") / f"RISCV-Performance-{directory.name}.zip"
+    print("报告压缩包", bundle(directory, target, pdf=pdf).resolve())
+
+
+def _publish(archive, args):
+    link = publish(archive, args.site)
+    print("评测报告", link.resolve())
+    print("站点入口", (args.site / "index.html").resolve())
+    if args.bundle:
+        _bundle(link.parent, args.bundle)
+
+
 def _main(args):
+    if isinstance(getattr(args, "bundle", None), Path):
+        check_output(args.bundle)
     if args.command == "setup":
         if args.ats:
             from . import ats_sources
@@ -102,7 +134,8 @@ def _main(args):
             sources.setup(args.sources, act4=args.act4, benchmarks=not args.isa_only)
     elif args.command == "ats":
         from . import ats
-        item = {"id": args.id, "transport": "ssh", "platform": "k1", "host": args.ssh}
+        item = {"id": args.id or f"{args.platform.upper()}-01", "transport": "ssh",
+                "platform": args.platform, "host": args.ssh}
         if args.port is not None:
             item["port"] = args.port
         _, devices = config.inventory({"devices": [item]})
@@ -114,8 +147,7 @@ def _main(args):
                                 timeout=args.timeout, deadline=args.deadline, toolchain=args.toolchain,
                                 cache=args.cache, jobs=args.jobs)
         print("私有记录", archive.resolve())
-        print("评测报告", publish(archive, args.site).resolve())
-        print("站点入口", (args.site / "index.html").resolve())
+        _publish(archive, args)
         return agent.exit_code(data)
     elif args.command == "inspect":
         import tempfile
@@ -138,7 +170,9 @@ def _main(args):
         n = verify(args.directory)
         print(f"SHA-256 一致，共 {n} 个文件")
     elif args.command == "publish":
-        print(publish(args.archive.resolve(), args.site.resolve()))
+        _publish(args.archive, args)
+    elif args.command == "bundle":
+        _bundle(args.directory, args.output, args.pdf)
     else:
         fw = Framework(args.framework or args.sources / sources.ZH)
         if args.command == "catalog":
@@ -147,14 +181,21 @@ def _main(args):
         else:
             profile, devices = selected(args)
             separate(args.site, args.runs)
+            policy = None
+            if args.auto_retest or args.retest_from:
+                policy = retest.Policy(samples=5 if args.retest_samples is None else args.retest_samples,
+                                       cv_threshold=10 if args.cv_threshold is None else args.cv_threshold)
+            elif args.retest_samples is not None or args.cv_threshold is not None:
+                raise Problem("--retest-samples 和 --cv-threshold 需配合 --auto-retest 或 --retest-from")
+            if args.retest_from:
+                separate(args.site, args.retest_from)
             archive, data = agent.run(framework=fw, profile=args.profile or profile,
                                       devices=devices, sources=args.sources, runs=args.runs,
                                       baseline=args.baseline, allow_jtag=args.allow_jtag,
-                                      stress_seconds=args.stress_seconds)
+                                      stress_seconds=args.stress_seconds, samples=args.samples,
+                                      policy=policy, retest_from=args.retest_from)
             print("私有记录", archive.resolve())
-            link = publish(archive, args.site)
-            print("评测报告", link.resolve())
-            print("站点入口", (args.site / "index.html").resolve())
+            _publish(archive, args)
             return agent.exit_code(data, strict=args.strict)
     return 0
 

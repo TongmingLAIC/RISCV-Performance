@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import re
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -17,6 +20,10 @@ REPOS = {
     "lmbench": ("https://github.com/intel/lmbench.git", "106eafd753226d10bfe5b542392bce44c06f3adb"),
 }
 ACT_REV = "e12261e166d8701f1c195ffded6fb201909bf12c"
+# Same RV64 development package as tools/alpine-rv64.sha256. Used only when
+# explicitly placed alongside the benchmark sources. No libraries are installed.
+TIRPC_APK = "libtirpc-dev-1.3.5-r0.apk"
+TIRPC_SHA256 = "bcd237e6bab375956c73720f15df97acf22a1951ef581ad21c1cca9c92172587"
 FILES = {
     "coremark": (
         ["core_list_join.c", "core_main.c", "core_matrix.c", "core_state.c", "core_util.c", "coremark.h",
@@ -33,6 +40,25 @@ FILES = {
         "c3d5f25304c13dc44f5d9c65701d85725a9f07775f99651b37b77b8585a8cb4d",
     ),
 }
+
+
+def tirpc_headers(root: Path):
+    """Read only the pinned headers needed to compile lmbench's lat_syscall."""
+    path = root / TIRPC_APK
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise Problem("无效的 libtirpc 头文件包")
+    blob = path.read_bytes()
+    if digest(blob) != TIRPC_SHA256:
+        raise Problem("libtirpc 头文件包校验失败，未发送到设备")
+    headers = {}
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as archive:
+        for item in archive:
+            match = re.fullmatch(r"usr/include/tirpc/(netconfig\.h|rpc/[a-z0-9_]+\.h)", item.name)
+            if match and item.isfile():
+                headers[match[1]] = archive.extractfile(item).read().decode("utf-8")
+    if not {"netconfig.h", "rpc/rpc.h"} <= headers.keys():
+        raise Problem("libtirpc 开发头文件不完整")
+    return headers
 
 
 def _git(folder, *args):

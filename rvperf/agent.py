@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, linux
+from . import __version__, linux, retest
 from .artifacts import controller_lock, seal, verify
 from .common import Problem, dumps, read_json, utc, write
 from .config import PROFILES, Device
@@ -78,17 +78,27 @@ def _advice(board):
         notes.append("仅验证工具链和测试流程。模拟速度受宿主机与动态翻译影响，不能推断实体芯片表现。")
     if board["observations"].get("filesystem") in ("tmpfs", "ramfs"):
         notes.append("临时目录位于内存文件系统，文件吞吐率只反映该路径，不代表磁盘或闪存带宽。")
-    if (board["observations"].get("peak_temperature") or 0) >= 85:
+    follow_up = board.get("retest", {})
+    for stage, params in (("首轮", board["parameters"]), ("补测", follow_up.get("parameters", {}))):
+        if params.get("tirpc_headers_sha256"):
+            notes.append(f"{stage} lmbench 使用经过校验的临时 libtirpc 开发头文件，未安装系统软件。")
+    temperatures = [board["observations"], follow_up.get("observations", {})]
+    if any(o.get("thermal_stop") or (o.get("peak_temperature") or 0) >= 85 for o in temperatures):
         notes.append("检测到热区温度达到 85 °C。请检查散热并在温度恢复后重新测试。")
-    unstable = [m["label"] for m in metrics(board).values() if (m["cv_pct"] or 0) >= 10]
-    if unstable:
-        notes.append("多轮变异系数达到 10% 的指标有" + "、".join(unstable) + "。建议在空闲环境复测。")
+    threshold = follow_up.get("cv_threshold", 10)
+    unstable = [m["label"] for m in metrics(board).values() if (m["cv_pct"] or 0) >= threshold]
+    if follow_up.get("source_id"):
+        notes.append("首轮 Linux 数据来自已校验的历史批次，本次只执行补测。当前指令目录不代表原批次的 ACT4 结果。")
+    if follow_up.get("tests"):
+        notes.append("补测结果单独统计，首轮的失败、异常和跳过记录均保留。")
+    elif unstable:
+        notes.append(f"多轮变异系数达到 {threshold:g}% 的指标有" + "、".join(unstable) + "。建议在空闲环境复测。")
     if any(t["id"] == "gcc_clang" and t["status"] == "SKIP" for t in board["tests"]):
-        notes.append("GCC 与 Clang 未同时可用，跨编译器调用兼容性仍未验证。")
+        notes.append("首轮未能同时使用 GCC 与 Clang，跳过了跨编译器调用检查。")
     return notes
 
 
-def _one(device: Device, framework, profile, sources, logs: Path, allow_jtag, stress_seconds=None):
+def _one(device: Device, framework, settings, sources, logs: Path, allow_jtag, policy, source):
     logs.mkdir(parents=True, exist_ok=False, mode=0o700)
     board = {
         "id": device.id, "platform": device.platform, "transport": device.transport,
@@ -121,19 +131,24 @@ def _one(device: Device, framework, profile, sources, logs: Path, allow_jtag, st
             if device.isa.mode == "plan" and device.isa.group == "rv64i-I":
                 board["isa"] = plan
             names = [row["name"] for row in plan["instructions"] if row["status"] != "N/A"]
-            print(f"  RV64I · {len(names)} 项，执行 {profile} 负载", flush=True)
+            print(f"  RV64I · {len(names)} 项，{'读取历史测量' if source else '执行 Linux 负载'}", flush=True)
+            stage = "linux"
             try:
-                settings = PROFILES[profile]
-                if stress_seconds is not None:
-                    settings = replace(settings, stress_seconds=stress_seconds)
-                proc, params = linux.measure(device, info, settings, sources, logs)
-                board["parameters"] = params
-                board["tests"], board["observations"] = assess(proc, params, names)
-                if device.isa.mode == "hardware" and (proc.code or not board["observations"]["finished"]
-                        or any(t["id"] == "transport" for t in board["tests"])):
-                    raise Problem("Linux 会话异常结束，不进入板端调试模式")
+                if not source:
+                    proc, params = linux.measure(device, info, settings, sources, logs)
+                    board["parameters"] = params
+                    board["tests"], board["observations"] = assess(proc, params, names)
+                    if device.isa.mode == "hardware" and (proc.code or not board["observations"]["finished"]
+                            or any(t["id"] == "transport" for t in board["tests"])):
+                        raise Problem("Linux 会话异常结束，不进入板端调试模式")
+                if policy:
+                    stage = "retest"
+                    retest.follow_up(board, device, settings, policy, names, sources, logs / stage,
+                                     source=source)
             except (Problem, OSError, ValueError) as exc:
-                _add_error(board, logs, "linux", exc)
+                if "retest" in board:
+                    board["retest"].update(status="ERROR", reason="补测未能完成，请核对执行错误")
+                _add_error(board, logs, stage, exc)
         step = "zhiyuan"
         if device.isa.mode == "simulator":
             from .simulator import simulate
@@ -147,6 +162,8 @@ def _one(device: Device, framework, profile, sources, logs: Path, allow_jtag, st
     board["seconds"] = round(time.monotonic() - start, 2)
     board["counts"] = dict(Counter(t["status"] for t in board["tests"]))
     states = set(board["counts"]) | {board["isa"].get("status", "NOT_RUN")}
+    if board.get("retest", {}).get("status") in BAD | {"PARTIAL"}:
+        states.add(board["retest"]["status"])
     if board["errors"] or "ERROR" in states or "TIMEOUT" in states:
         board["status"] = "ERROR"
     elif "FAIL" in states:
@@ -165,6 +182,8 @@ def _one(device: Device, framework, profile, sources, logs: Path, allow_jtag, st
 
 
 def _comparable(board, previous, profile, base_profile):
+    if any(b.get("retest", {}).get("source_id") for b in (board, previous)):
+        return False
     if board["kind"] != "linux" or previous.get("kind") != "linux":
         return False
     if board.get("status") in BAD or previous.get("status") in BAD:
@@ -174,6 +193,7 @@ def _comparable(board, previous, profile, base_profile):
     if board["parameters"] != previous.get("parameters") or not board["parameters"]:
         return False
     for key in ("arch", "isa", "compiler", "compiler_version", "cores", "scaling_governor", "marchid",
+                "cpu_online", "cpu_allowed", "cpu_groups",
                 "available_cores", "vendor", "cpuinfo_max_freq", "memory_kib", "pagesize", "mmu"):
         if board["info"].get(key) != previous.get("info", {}).get(key):
             return False
@@ -200,11 +220,25 @@ def compare(report, baseline):
 
 
 def run(*, framework: Framework, devices: list[Device], profile: str, sources: Path, runs: Path,
-        allow_jtag=False, baseline: Path | None = None, stress_seconds=None):
+        allow_jtag=False, baseline: Path | None = None, stress_seconds=None,
+        samples=None, policy: retest.Policy | None = None, retest_from: Path | None = None):
     if stress_seconds is not None and (type(stress_seconds) is not int or not 1 <= stress_seconds <= 86400):
         raise Problem("压力测试时长须为 1–86400 秒")
     if any(d.isa.mode == "hardware" for d in devices) and not allow_jtag:
         raise Problem("硬件模式可能中止目标 Linux。确认已独占板卡及探针后用 --allow-jtag 运行。")
+    settings = PROFILES[profile]
+    if samples is not None:
+        settings = replace(settings, samples=retest.check_samples(samples))
+    if stress_seconds is not None:
+        settings = replace(settings, stress_seconds=stress_seconds)
+    originals = {}
+    if retest_from:
+        if samples is not None or baseline or runs.resolve().is_relative_to(retest_from.resolve()):
+            raise Problem("历史补测不能设置首轮采样数、基线，或将新记录写入原批次")
+        originals = retest.load_source(retest_from, devices, profile)
+        policy = policy or retest.Policy()
+    if policy and any(d.transport == "none" or d.isa.mode == "hardware" for d in devices):
+        raise Problem("自动补测仅支持 Linux 负载，请将离线设备和独占 JTAG 任务另行运行")
     previous = None
     if baseline:
         verify(baseline, public=True)
@@ -223,8 +257,8 @@ def run(*, framework: Framework, devices: list[Device], profile: str, sources: P
     with controller_lock(runs):
         directory.mkdir(mode=0o700)
         for device in devices:
-            board = _one(device, framework, profile, sources, directory / "raw" / device.id,
-                         allow_jtag, stress_seconds)
+            board = _one(device, framework, settings, sources, directory / "raw" / device.id,
+                         allow_jtag, policy, originals.get(device.id))
             data["devices"].append(board)
             write(directory / "progress.json", dumps(data))
         if previous:

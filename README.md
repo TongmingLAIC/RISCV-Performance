@@ -14,13 +14,24 @@ The agent detects each board’s capabilities, adjusts workloads to the availabl
 
 | Workflow | What the agent does |
 | --- | --- |
-| Zhiyuan Damo RV ATS | Runs user-space vector tests on SpacemiT K1 over SSH. |
+| Zhiyuan Damo RV ATS | Runs Linux user-space vector tests on SpacemiT K1 and K3 over SSH. |
 | Zhiyuan ACT4 | Runs bare-metal instruction set tests via JTAG or verifies imported test records. |
 | Linux benchmarks | Measures CPU throughput, memory latency and bandwidth, system call latency, and file I/O using CoreMark, STREAM, lmbench, and built-in tests. |
 | Compatibility and stability | Checks firmware interfaces, ABI compatibility between GCC and Clang, and correctness under sustained load. |
 
 ## Reporting
 
-The agent publishes a local static site with per-device summaries, individual test outcomes, and performance metrics. It can compare compatible Linux runs against a baseline and export reports in Markdown, JSON, and CSV. Raw logs stay separate from the published files.
+On boards with several CPU groups, the report shows online CPUs and the CPUs available to the session, grouped by RISC-V architecture ID when Linux exposes it.
+
+The agent publishes a local static site with per-device results and timing charts. Reports include sample counts, mean, median, range, population standard deviation, and coefficient of variation. Comparable Linux runs can be checked against a baseline.
+
+Add `--auto-retest` to a Linux run to repeat failed or noisy tests once. The report keeps the original and follow-up results separate. After fixing a missing dependency, use `--retest-from .runs/BATCH_ID` with the same board ID and profile to revisit eligible tests.
+
+```bash
+python -m rvperf run --ssh lab-k1 --id K1-01 --profile standard --auto-retest --bundle
+python -m rvperf ats --ssh lab-k3 --platform k3 --bundle
+```
+
+`--bundle` packages the HTML, Markdown, JSON, CSV, and checksums in a ZIP under `output/`. To package a published report without a board, use `python -m rvperf bundle site/runs/BATCH_ID`. Raw logs stay private.
 
 **Documentation in Chinese** · [User Guide](docs/usage.md) · [Hardware Setup](docs/lab-guide.md) · [Methodology](docs/methodology.md)

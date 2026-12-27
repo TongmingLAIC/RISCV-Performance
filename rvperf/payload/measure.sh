@@ -46,22 +46,28 @@ run() {
     end "$which_test" "$rc"
 }
 build() { timeout -k 3 120 "$@" </dev/null 2>&1; }
+# @cases rv64i
 if build "$cc" -O2 rv64i.c -o isa; then run rv64i 20 ./isa; else note rv64i 70; fi
+# @cases gc
 if [ @GC@ -eq 1 ]; then
     if build "$cc" -O2 -march=rv64gc -mabi=lp64d gc.c -o gc; then run gc 20 ./gc; else note gc 70; fi
 else note gc 77; fi
+# @cases rvv
 if [ @VECTOR@ -eq 1 ]; then
     if build "$cc" -O2 -fno-tree-vectorize -march=rv64gcv -mabi=lp64d rvv.c -o vector; then
         run rvv 20 ./vector
     else note rvv 70; fi
 else note rvv 77; fi
+# @cases traps
 if build "$cc" -O2 traps.c -o traps; then run traps 15 ./traps; else note traps 70; fi
+# @cases architecture fdt acpi smbios
 if build "$cc" -O2 -pthread platform.c -o platform; then
-    for case_name in architecture fdt acpi smbios; do run "$case_name" 20 ./platform "$case_name"; done
+    for case_name in @PLATFORM@; do run "$case_name" 20 ./platform "$case_name"; done
 else
-    for case_name in architecture fdt acpi smbios; do note "$case_name" 70; done
+    for case_name in @PLATFORM@; do note "$case_name" 70; done
 fi
 
+# @cases abi gcc_clang clang_gcc
 abi_case() {
     if build "$2" -O2 -c abi.c -o caller.o &&
        build "$3" -O2 -DCALLEE -c abi.c -o callee.o &&
@@ -69,14 +75,21 @@ abi_case() {
         run "$1" 20 ./abi
     else note "$1" 70; fi
 }
+# @cases abi
 abi_case abi "$cc" "$cc"
+# @cases gcc_clang clang_gcc
 if command -v gcc >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+# @cases gcc_clang
     abi_case gcc_clang gcc clang
+# @cases clang_gcc
     abi_case clang_gcc clang gcc
-else note gcc_clang 77; note clang_gcc 77; fi
+# @cases gcc_clang clang_gcc
+else @ABI_SKIPS@; fi
 
+# @cases cpu memory system file stress
 if build "$cc" -O2 -ffp-contract=off -pthread native.c -o native; then
-    for task in cpu memory system file; do
+# @cases cpu memory system file
+    for task in @TASKS@; do
         case "$task" in
             cpu) amount=$workers ;;
             memory) amount=$mib ;;
@@ -90,12 +103,16 @@ if build "$cc" -O2 -ffp-contract=off -pthread native.c -o native; then
             i=$((i + 1))
         done
     done
+# @cases stress
     run stress "$((seconds+30))" ./native stress "$workers" "$seconds"
+# @cases cpu memory system file stress
 else
-    for task in cpu memory system file stress; do note "$task" 70; done
+    for task in @NATIVE@; do note "$task" 70; done
 fi
+# @cases pmu
 if build "$cc" -O2 pmu.c -o pmu; then run pmu 30 ./pmu; else note pmu 70; fi
 
+# @cases stream
 if [ -f stream.c ] && [ "$mib" -gt 0 ]; then
     if build "$cc" -O3 "-DSTREAM_ARRAY_SIZE=$((mib*131072))" -DNTIMES=10 stream.c -lm -o stream; then
         i=0
@@ -106,6 +123,7 @@ if [ -f stream.c ] && [ "$mib" -gt 0 ]; then
     else note stream 70; fi
 else note stream 77; fi
 
+# @cases coremark coremark_test
 if [ -f core_main.c ]; then
     if build "$cc" -O2 -Iposix -I. '-DFLAGS_STR="-O2"' core_list_join.c core_main.c core_matrix.c \
         core_state.c core_util.c posix/core_portme.c -lrt -o coremark; then
@@ -114,11 +132,13 @@ if [ -f core_main.c ]; then
     else note coremark_test 70; note coremark 70; fi
 else note coremark_test 77; note coremark 77; fi
 
+# @cases lmbench
 if [ -f lat_syscall.c ]; then
-    if build "$cc" -std=gnu11 -O2 -I/usr/include/tirpc -ffunction-sections -Wl,--gc-sections \
+    if build "$cc" -std=gnu11 -O2 -I@RPC_INCLUDE@ -ffunction-sections -Wl,--gc-sections \
         lat_syscall.c lib_timing.c \
         lib_sched.c lib_stats.c lib_debug.c getopt.c -lm -o lat_syscall; then
         run lmbench 180 ./lat_syscall -N 5 null
     else note lmbench 70; fi
 else note lmbench 77; fi
+# @cases *
 printf 'RVP:temp=%s\nRVP:finished=1\n' "$(temperature)"

@@ -11,10 +11,16 @@ from pathlib import Path
 from .common import Problem, Process, digest, execute, record, write
 from .config import Device, Profile
 from .guest import guest
-from .sources import REPOS, benchmark_files
+from .results import CASES
+from .sources import REPOS, TIRPC_APK, TIRPC_SHA256, benchmark_files, tirpc_headers
 
 PAYLOAD = Path(__file__).parent / "payload"
-NATIVE = ("abi.c", "rv64i.c", "gc.c", "rvv.c", "traps.c", "pmu.c", "platform.c", "native.c")
+NATIVE = {
+    "abi.c": ("abi", "gcc_clang", "clang_gcc"),
+    "rv64i.c": ("rv64i",), "gc.c": ("gc",), "rvv.c": ("rvv",), "traps.c": ("traps",), "pmu.c": ("pmu",),
+    "platform.c": ("architecture", "fdt", "acpi", "smbios"),
+    "native.c": ("cpu", "memory", "system", "file", "stress"),
+}
 
 
 def call(device: Device, script: str, timeout: int) -> Process:
@@ -56,6 +62,64 @@ def _public_platform(raw):
     return "generic"
 
 
+def _cpus(value):
+    """Parse an ordered kernel CPU list without expanding unbounded ranges."""
+    cpus = set()
+    last = -1
+    if len(value) > 1024:
+        return cpus
+    for part in value.split(","):
+        pair = re.fullmatch(r"([0-9]{1,4})(?:-([0-9]{1,4}))?", part)
+        if not pair:
+            return set()
+        start, end = int(pair[1]), int(pair[2] or pair[1])
+        if not last < start <= end < 4096:
+            return set()
+        cpus.update(range(start, end + 1))
+        last = end
+    return cpus
+
+
+def _ranges(cpus):
+    result = []
+    for cpu in sorted(cpus):
+        if cpu - 1 not in cpus:
+            start = cpu
+        if cpu + 1 not in cpus:
+            result.append(str(cpu) if start == cpu else f"{start}-{cpu}")
+    return ",".join(result)
+
+
+def _affinity(raw):
+    online = _cpus(raw.get("cpu_online", ""))
+    allowed = _cpus(raw.get("cpu_allowed", ""))
+    info = {}
+    if online:
+        info["cpu_online"] = _ranges(online)
+    if not allowed or (online and not allowed <= online):
+        return info
+    info["cpu_allowed"] = _ranges(allowed)
+    pairs = raw.get("cpu_marchids", "")
+    if not online or len(pairs) > 24 * len(online):
+        return info
+    groups = {}
+    remaining = online.copy()
+    for entry in pairs.split():
+        pair = re.fullmatch(r"([0-9]{1,4}):(0x[0-9a-fA-F]{1,16})", entry)
+        if not pair or int(pair[1]) not in remaining:
+            return info
+        cpu = int(pair[1])
+        remaining.remove(cpu)
+        groups.setdefault(hex(int(pair[2], 16)), set()).add(cpu)
+    # Hotplug, incomplete cpuinfo, or repeated processor IDs can invalidate a snapshot.
+    if not remaining:
+        info["cpu_groups"] = [
+            {"marchid": key, "online": _ranges(ids), "allowed": _ranges(ids & allowed)}
+            for key, ids in sorted(groups.items(), key=lambda group: min(group[1]))
+        ]
+    return info
+
+
 def parse_probe(proc: Process):
     if proc.code:
         reason = {
@@ -74,7 +138,7 @@ def parse_probe(proc: Process):
             raw[key] = value.strip()
     if (raw.get("done"), raw.get("arch"), raw.get("system")) != ("1", "riscv64", "Linux"):
         raise Problem("未收到完整的 RV64 Linux 身份信息")
-    info = {"arch": "riscv64", "detected": _public_platform(raw)}
+    info = {"arch": "riscv64", "detected": _public_platform(raw), **_affinity(raw)}
     for key in ("devicetree", "efi", "acpi", "smbios", "kvm", "iommu", "gcc", "clang", "cc",
                 "timeout", "mktemp", "rpc_headers"):
         info[key] = raw.get(key) == "yes"
@@ -133,7 +197,7 @@ def parameters(info: dict, profile: Profile):
 
 
 def _source(filename, content):
-    if not re.fullmatch(r"(?:posix/)?[a-z0-9_]+\.[ch]", filename):
+    if not re.fullmatch(r"(?:posix/)?[a-z0-9_]+\.[ch]|rpc/[a-z0-9_]+\.h", filename):
         raise Problem("意外的板端源文件名")
     marker = "_RVP_" + digest(content.encode())
     if not content.endswith("\n"):
@@ -141,26 +205,69 @@ def _source(filename, content):
     return f"cat >{filename} <<'{marker}' || exit 42\n{content}{marker}\n"
 
 
-def assemble(info, profile, sources: Path):
+def _selection(cases):
+    if cases is None:
+        return set(CASES)
+    if not isinstance(cases, (list, tuple)) or not cases or any(
+        not isinstance(key, str) or key not in CASES for key in cases
+    ):
+        raise Problem("需要非空的有效 Linux 测试项目列表")
+    chosen = set(cases)
+    if len(chosen) != len(cases):
+        raise Problem("Linux 测试项目重复")
+    if ("coremark" in chosen) != ("coremark_test" in chosen):
+        raise Problem("CoreMark 必须同时执行正确性检查和性能测试")
+    return chosen
+
+
+def _stages(selected):
+    # Each marker starts a block, with no nesting. Filter before injecting any source.
+    # A full run renders byte-for-byte as before so existing baselines stay comparable.
+    lines = []
+    keep = True
+    for line in (PAYLOAD / "measure.sh").read_text(encoding="utf-8").splitlines(keepends=True):
+        if line.startswith("# @cases "):
+            keys = line.split()[2:]
+            keep = keys == ["*"] or not selected.isdisjoint(keys)
+        elif keep:
+            lines.append(line)
+    return "".join(lines)
+
+
+def assemble(info, profile, sources: Path, *, cases=None):
+    selected = _selection(cases)
     if info.get("compiler") not in ("gcc", "clang", "cc"):
         raise Problem("设备缺少 C 编译器，请提供 GCC 或 Clang")
     if not (info.get("timeout") and info.get("mktemp")):
         raise Problem("缺少 timeout 或 mktemp，无法限制运行时间或创建临时目录")
     params = parameters(info, profile)
-    files = {name: (PAYLOAD / name).read_text(encoding="utf-8") for name in NATIVE}
+    files = {name: (PAYLOAD / name).read_text(encoding="utf-8")
+             for name, keys in NATIVE.items() if not selected.isdisjoint(keys)}
+    supplemental = ("lmbench" in selected and not info.get("rpc_headers")
+                    and (sources / TIRPC_APK).is_file())
     for name in ("stream", "coremark", "lmbench"):
         allowed = (name == "stream" or name == "coremark" and profile.coremark
-                   or name == "lmbench" and info.get("rpc_headers", False))
-        extras = benchmark_files(sources, name) if allowed else {}
+                   or name == "lmbench" and (info.get("rpc_headers") or supplemental))
+        extras = benchmark_files(sources, name) if allowed and name in selected else {}
         if extras:
             files.update({f.removeprefix("src/"): text for f, text in extras.items()})
         params[name + "_revision"] = REPOS[name][1] if extras else None
     params["rpc_headers"] = info.get("rpc_headers", False)
-    script = (PAYLOAD / "measure.sh").read_text(encoding="utf-8")
+    script = _stages(selected)
+    if supplemental and params["lmbench_revision"]:
+        files.update(tirpc_headers(sources))
+        params["tirpc_headers_sha256"] = TIRPC_SHA256
+        script = script.replace("@SOURCES@", "mkdir rpc || exit 42\n@SOURCES@")
+    native = [key for key in NATIVE["native.c"] if key in selected]
     tokens = {
         "CC": info["compiler"], "SAMPLES": params["samples"], "MEMORY": params["memory_mib"],
         "FILE": params["file_mib"], "WORKERS": params["workers"], "STRESS": params["stress_seconds"],
+        "RPC_INCLUDE": "." if "tirpc_headers_sha256" in params else "/usr/include/tirpc",
         "VECTOR": int(params["vector"]), "GC": int(params["gc"]),
+        "PLATFORM": " ".join(key for key in NATIVE["platform.c"] if key in selected),
+        "NATIVE": " ".join(native),
+        "TASKS": " ".join(key for key in native if key != "stress"),
+        "ABI_SKIPS": "; ".join(f"note {key} 77" for key in ("gcc_clang", "clang_gcc") if key in selected),
     }
     for key, value in tokens.items():
         script = script.replace(f"@{key}@", str(value))
@@ -169,8 +276,8 @@ def assemble(info, profile, sources: Path):
     return script, params
 
 
-def measure(device, info, profile, sources, logs):
-    script, params = assemble(info, profile, sources)
+def measure(device, info, profile, sources, logs, *, cases=None):
+    script, params = assemble(info, profile, sources, cases=cases)
     write(logs / "payload.sh", script)
     result = call(device, script, 600 + 180 * params["samples"] + params["stress_seconds"])
     record(logs, "measure", result)

@@ -165,12 +165,22 @@ def _values(key, text, params):
     return values
 
 
+def sample_stats(samples):
+    """Describe a single measurement phase. A singleton says nothing about repeatability."""
+    if not samples or any(type(x) not in (float, int) or not 0 < x < 1e18 for x in samples):
+        raise Problem("指标样本须为有效正数")
+    mean = statistics.fmean(samples)
+    stddev = statistics.pstdev(samples) if len(samples) > 1 else None
+    return {"count": len(samples), "mean": round(mean, 6),
+            "stddev": round(stddev, 6) if stddev is not None else None,
+            "median": round(statistics.median(samples), 6), "min": min(samples), "max": max(samples),
+            "cv_pct": round(100 * stddev / mean, 2) if stddev is not None else None}
+
+
 def _stats(name, samples):
     label, unit, direction = METRICS[name]
     return {"id": name, "label": label, "unit": unit, "direction": direction, "samples": samples,
-            "median": round(statistics.median(samples), 6), "min": min(samples), "max": max(samples),
-            "cv_pct": round(100 * statistics.pstdev(samples) / statistics.fmean(samples), 2)
-            if len(samples) > 1 else None}
+            **sample_stats(samples)}
 
 
 def _result(case, items, params, names):
@@ -234,13 +244,19 @@ def _result(case, items, params, names):
     return out
 
 
-def assess(proc: Process, params, names):
+def assess(proc: Process, params, names, *, cases=None):
     frames, finished, temps, fs = _frames(proc.out)
-    tests = [_result(key, frames[key], params, names) for key in CASES]
+    expected = set(CASES if cases is None else cases)
+    if not expected or not expected <= CASES.keys() or frames.keys() - expected:
+        raise Problem("采集结果与指定测试范围不符")
+    if ("coremark" in expected) != ("coremark_test" in expected):
+        raise Problem("CoreMark 性能和自检须配对执行")
+    tests = [_result(key, frames[key], params, names) for key in CASES if key in expected]
     by_id = {test["id"]: test for test in tests}
-    if by_id["coremark_test"]["status"] != "PASS" and by_id["coremark"]["status"] == "PASS":
+    if ("coremark" in expected and by_id["coremark_test"]["status"] != "PASS"
+            and by_id["coremark"]["status"] == "PASS"):
         by_id["coremark"].update(status="PARTIAL", reason="配套验证未通过，迭代率已排除", metrics=[])
-    if proc.code or not finished or any(not frames[key] for key in CASES):
+    if proc.code or not finished or any(not frames[key] for key in expected):
         tests.append({
             "id": "transport", "category": "执行", "label": "采集完整性",
             "method": "检查进程退出码和完整记录", "metrics": [],
@@ -252,6 +268,7 @@ def assess(proc: Process, params, names):
     return tests, {
         "filesystem": fs, "peak_temperature": max(temps) if temps else None,
         "temperature_samples": len(temps), "finished": finished,
+        "thermal_stop": any(rc == 78 for items in frames.values() for rc, _ in items),
     }
 
 

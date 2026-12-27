@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
-from .results import metrics
+from .results import metrics, sample_stats
 
 ASSETS = Path(__file__).parent / "assets"
 STATES = {
@@ -138,11 +138,12 @@ def _summary(board):
         act4 = ("ACT4 指令验证", "未执行", "", f"{total} 个适用目标")
     if tests:
         items = [
-            ("Linux 测试通过", str(passed), f"/ {len(tests)}", f'{board["counts"].get("SKIP", 0)} 项跳过'),
+            ("首轮 Linux 通过" if board.get("retest") else "Linux 测试通过", str(passed), f"/ {len(tests)}",
+             f'{board["counts"].get("SKIP", 0)} 项跳过'),
             ("用户态指令通过", str(good) if smoke else "—", f"/ {len(smoke)}" if smoke else "", "RV64I 基础检查"),
             act4,
             ("性能指标", str(sum(m["direction"] != "context" for m in metrics(board).values())), "项",
-             "通过校验的指标"),
+             "首轮通过校验的指标" if board.get("retest") else "通过校验的指标"),
         ]
     else:
         items = [
@@ -176,25 +177,86 @@ def _sample_chart(m):
     stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>{dots}</svg>"""
 
 
-def _performance(board):
-    if not metrics(board):
+def _measurements(board):
+    """Keep each phase's samples independent and show paired values next to one another."""
+    groups = {}
+    for phase, run in (("initial", board), ("retest", board.get("retest", {}))):
+        for test in run.get("tests", []):
+            if test["status"] != "PASS":
+                continue
+            for m in test["metrics"]:
+                if not {"stddev", "count", "mean"} <= m.keys():  # Older v1 reports omit these.
+                    m = m | sample_stats(m["samples"])
+                groups.setdefault((test["id"], m["id"]), []).append((phase, test, m))
+    for rows in groups.values():
+        yield from rows
+
+
+def _comparisons(board):
+    """Include failed runs, incomplete follow-ups and checks that have no numeric metric."""
+    follow = board.get("retest", {})
+    first = {t["id"]: t for t in board["tests"]}
+    second = {t["id"]: t for t in follow.get("tests", [])}
+    triggers = follow.get("triggers", {})
+    for key in dict.fromkeys([*triggers, *second]):
+        yield key, first.get(key, {}), second.get(key, {}), triggers.get(key, "")
+
+
+def _retest_context(follow):
+    parts = []
+    if follow.get("source_id"):
+        parts.append(f'首轮批次 {follow["source_id"]}')
+    parts.extend((f'重复采样项目计划补测 {follow["samples"]} 轮', f'变异系数阈值 {fmt(follow["cv_threshold"])}%'))
+    obs = follow.get("observations", {})
+    if obs.get("peak_temperature") is not None:
+        parts.append(f'补测峰值温度 {fmt(obs["peak_temperature"])} °C')
+    if obs.get("filesystem"):
+        parts.append(f'补测文件系统 {obs["filesystem"]}')
+    return " · ".join(parts)
+
+
+def _retest(board):
+    follow = board.get("retest")
+    if not follow:
         return ""
     rows = []
-    any_baseline = any("change_pct" in m for m in metrics(board).values())
+    for key, first, second, trigger in _comparisons(board):
+        label = second.get("label") or first.get("label", key)
+        reason = second.get("reason")
+        note = f'<div class="reason">{e(reason)}</div>' if reason else ""
+        rows.append(f'<tr><td>{e(label)}</td><td>{tag(first["status"]) if first else "—"}</td>'
+                    f'<td>{tag(second.get("status", "NOT_RUN"))}</td><td>{e(trigger)}{note}</td></tr>')
+    table = ""
+    if rows:
+        table = f"""<div class="scroll"><table class="checks"><thead><tr><th>项目</th><th>首轮</th>
+        <th>补测</th><th>触发原因与结果</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>"""
+    reason = follow.get("reason") or ("" if follow.get("tests") else "未收到补测结果")
+    note = f'<p class="context">{e(reason)}</p>' if reason else ""
+    return f"""<section class="box retest"><div class="section-title"><h3>补测对照</h3>
+    {tag(follow["status"])}</div><p class="context">{e(_retest_context(follow))}</p>{table}{note}</section>"""
+
+
+def _performance(board):
+    measurements = list(_measurements(board))
+    if not measurements:
+        return ""
+    rows = []
+    any_baseline = any("change_pct" in m for _, _, m in measurements)
+    threshold = board.get("retest", {}).get("cv_threshold", 10)
     keys = ("coremark", "cpu", "pmu", "stream", "memory", "system", "lmbench", "file", "rvv", "stress")
-    cases = {t["id"]: t for t in board["tests"]}
     for key in keys:
-        if key not in cases:
-            continue
-        test = cases[key]
-        for m in test["metrics"]:
+        for phase, test, m in measurements:
+            if test["id"] != key:
+                continue
             direction = {"higher": "↑", "lower": "↓", "context": ""}[m["direction"]]
             name = e(m["label"])
             if key == "stream":
                 name = "STREAM · " + name
+            if board.get("retest"):
+                name = ("补测" if phase == "retest" else "首轮") + " · " + name
             cv = m["cv_pct"]
             dispersion = "—" if cv is None else fmt(cv) + "%"
-            cls = ' class="noisy"' if cv is not None and cv >= 10 else ""
+            cls = ' class="noisy"' if cv is not None and cv >= threshold else ""
             delta = ""
             if any_baseline:
                 delta = "<td>—</td>"
@@ -202,19 +264,21 @@ def _performance(board):
                     suffix = "improve" if m["gain_pct"] >= 0 else "decline"
                     delta = f'<td class="{suffix}">{m["change_pct"]:+.2f}%</td>'
             samples = " · ".join(fmt(n) for n in m["samples"])
-            rows.append(f"""<tr>
+            count = f'{m["count"]} 轮 ' if m["count"] > 1 else ""
+            rows.append(f"""<tr class="phase-{phase}">
             <td><details><summary>{name} <span class="direction">{direction}</span></summary>
             <div class="samples">{e(test["method"])}<br>采样值 {e(samples)}</div></details></td>
             <td class="value">{fmt(m["median"])} <span>{e(m["unit"])}</span></td>
-            <td>{_sample_chart(m)}</td><td>{fmt(m["min"]) + " – " + fmt(m["max"]) if len(m["samples"]) > 1 else "—"}</td>
-            <td{cls}>{dispersion}</td>{delta}</tr>""")
+            <td>{count}{_sample_chart(m)}</td><td>{fmt(m["min"]) + " – " + fmt(m["max"]) if m["count"] > 1 else "—"}</td>
+            <td{cls}>{dispersion}</td><td>{fmt(m["mean"])} / {fmt(m["stddev"])}</td>{delta}</tr>""")
     th = "<th>变化</th>" if any_baseline else ""
     change = " 变化按本轮中位数相对基线计算，绿色表示改善。" if any_baseline else ""
     return f"""<section class="box measurement"><div class="section-title">
     <h3>性能与负载</h3><span>↑ 越高越好　↓ 越低越好</span></div>
     <div class="scroll"><table class="numbers"><thead><tr><th>指标</th><th>中位数</th><th>逐轮采样</th>
-    <th>最小 – 最大</th><th>变异系数</th>{th}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>
-    <p class="caption"><span class="screen">展开指标可查看方法和原始数值。</span>每条折线以零为起点，按本行最大值缩放。橙色标出变异系数 ≥ 10% 的项目。{change}</p></section>"""
+    <th>最小 – 最大</th><th>变异系数</th><th>平均值 / 总体标准差</th>{th}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>
+    <p class="caption"><span class="screen">展开指标可查看方法和原始数值。</span>各行独立统计，单次采样不计算标准差和变异系数。
+    每条折线以零为起点，按本行最大值缩放。橙色标出变异系数 ≥ {fmt(threshold)}% 的项目。{change}</p></section>"""
 
 
 def _filters(placeholder, states):
@@ -237,7 +301,8 @@ def _tests(board):
             rows.append(f"""<tr data-status="{e(test["status"])}"><td>{e(group)}</td>
             <td><b>{e(test["label"])}</b></td><td>{tag(test["status"])}</td>
             <td>{e(test["method"])}{reason}</td></tr>""")
-    return f"""<section class="box filterable linux-tests"><div class="section-title"><h3>Linux 检查明细</h3>
+    title = "首轮 Linux 检查明细" if board.get("retest") else "Linux 检查明细"
+    return f"""<section class="box filterable linux-tests"><div class="section-title"><h3>{title}</h3>
     <div class="counts">{_badge_counts(board["counts"])}</div></div>
     {_filters("搜索项目或方法", board["counts"])}
     <div class="scroll"><table class="checks"><thead><tr><th>维度</th><th>项目</th><th>结果</th><th>依据与说明</th></tr>
@@ -296,6 +361,18 @@ def _isa(board):
     <th>智远 ACT4</th><th>映射文件</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div></details></section>"""
 
 
+def _cpu_scope(info):
+    """A session may be allowed to run on only one of several CPU groups."""
+    entries = []
+    for key, label in (("cpu_online", "在线 CPU"), ("cpu_allowed", "会话允许 CPU")):
+        if info.get(key):
+            entries.append((label, info[key]))
+    for group in info.get("cpu_groups", []):
+        scope = f'可用 {group["allowed"]}' if group["allowed"] else "本会话不可用"
+        entries.append((f'CPU {group["online"]}', f'marchid {group["marchid"]} · {scope}'))
+    return entries
+
+
 def _environment(board, data):
     info, params, obs = board["info"], board["parameters"], board["observations"]
     is_ats = data["profile"] == "ats"
@@ -314,6 +391,7 @@ def _environment(board, data):
             ] if info.get(k)) or "未发现"),
             ("KVM 节点", "可见" if info.get("kvm") else "未发现"),
         ]
+        entries.extend(_cpu_scope(info))
     if is_ats:
         entries += [(label, f"{ats[key]}{unit}") for key, label, unit in (
             ("runtime", "运行参数 runtime", ""), ("seed", "随机种子", ""), ("timeout", "单例超时", " 秒")
@@ -342,21 +420,28 @@ def _environment(board, data):
     for key, label in (("qemu_version", "QEMU"), ("reference", "参考配置")):
         if board["isa"].get(key):
             versions.append((label, board["isa"][key]))
+    repeat = board.get("retest", {}).get("parameters", {})
     for key, label in (("coremark_revision", "CoreMark"), ("stream_revision", "STREAM"),
                        ("lmbench_revision", "lmbench")):
-        if params.get(key):
-            versions.append((label, params[key][:12]))
+        if revision := params.get(key) or repeat.get(key):
+            versions.append((label, revision[:12]))
+    if headers := params.get("tirpc_headers_sha256") or repeat.get("tirpc_headers_sha256"):
+        versions.append(("libtirpc 头文件摘要", headers[:12]))
     rows = "".join(f"<dt>{e(k)}</dt><dd><code>{e(v)}</code></dd>" for k, v in versions)
     notes = "".join(f"<li>{e(note)}</li>" for note in board["notes"] if not (
         board["kind"] == "qemu" and note.startswith("仅验证工具链")))
     advise = f'<section class="box notes"><h3>结果解读</h3><ul>{notes}</ul></section>' if notes else ""
     hashes = [("原始证据清单", board["evidence_sha256"])]
+    if board.get("retest", {}).get("source_evidence_sha256"):
+        hashes.append(("首轮证据清单", board["retest"]["source_evidence_sha256"]))
+    printed = "".join(f'<p class="print-only caption">{e(label)} SHA-256　<code>{e(value)}</code></p>'
+                      for label, value in hashes)
     if is_ats:
         hashes += [("智远命令入口", fw.get("cli_sha256")), ("板端运行脚本", ats.get("runner_sha256"))]
     evidence = "".join(f"<div>{e(label)} SHA-256<code>{e(value)}</code></div>" for label, value in hashes if value)
     return f"""<aside>{advise}{hardware}<section class="box"><h3>版本与证据</h3>
     <dl>{rows}</dl><details><summary>原始证据摘要</summary>{evidence}</details>
-    <p class="print-only caption">原始证据清单 SHA-256　<code>{e(board["evidence_sha256"])}</code></p>
+    {printed}
     <a href="SHA256SUMS" download>报告校验清单 {ARROW}</a></section></aside>"""
 
 
@@ -516,7 +601,7 @@ def html_report(data):
         panels.append(f"""<article id="device-{i}" data-panel="{i}"{full}>
         <section class="box overview">{_heading(board)}{_summary(board)}</section>
         <div class="layout"><div class="column">
-        {_performance(board)}{_tests(board)}{_isa(board)}{_scope(board)}
+        {_performance(board)}{_retest(board)}{_tests(board)}{_isa(board)}{_scope(board)}
         </div>{_environment(board, data)}</div></article>""")
     tabs = f'<nav class="device-list" aria-label="选择设备">{"".join(links)}</nav>' if len(links) > 1 else ""
     baseline = f' · 基线 {e(data["baseline"])}' if data.get("baseline") else ""
@@ -524,6 +609,23 @@ def html_report(data):
     <div class="minor">{stamp(data["started"])} UTC+8　·　{PROFILES[data["profile"]]}　·　{len(devices)} 台设备{baseline}</div>
     <code>{e(data["id"])}</code></div>{_batch(devices)}{tabs}{"".join(panels)}"""
     return _page(title, body)
+
+
+def _csv_cell(value):
+    # Spreadsheet applications may treat formula prefixes in text as executable expressions.
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def _csv_rows(board):
+    yield from _measurements(board)
+    for key, first, second, _ in _comparisons(board):
+        for phase, test in (("initial", first), ("retest", second)):
+            if not test and phase == "initial":
+                continue
+            if test.get("status") != "PASS" or not test.get("metrics"):
+                yield phase, test or {"id": key, "status": "NOT_RUN", "reason": board["retest"]["reason"]}, {}
 
 
 def csv_report(data):
@@ -536,14 +638,17 @@ def csv_report(data):
                 writer.writerow((data["id"], board["id"], board["kind"], data["profile"], *row))
         return "\ufeff" + output.getvalue()
     writer.writerow(("run_id", "device", "kind", "profile", "case", "metric", "unit", "direction",
-                     "median", "min", "max", "cv_pct", "baseline", "change_pct", "samples", "method"))
+                     "median", "min", "max", "cv_pct", "baseline", "change_pct", "samples", "method",
+                     "count", "mean", "stddev", "phase", "status", "trigger", "reason", "source_id"))
     for d in data["devices"]:
-        for test in d["tests"]:
-            for m in test["metrics"]:
-                writer.writerow((data["id"], d["id"], d["kind"], data["profile"], test["id"], m["id"],
-                                 m["unit"], m["direction"], m["median"], m["min"], m["max"], m["cv_pct"],
-                                 m.get("baseline"), m.get("change_pct"), " ".join(map(str, m["samples"])),
-                                 test["method"]))
+        follow = d.get("retest", {})
+        for phase, test, m in _csv_rows(d):
+            row = (data["id"], d["id"], d["kind"], data["profile"], test["id"], m.get("id"),
+                   m.get("unit"), m.get("direction"), m.get("median"), m.get("min"), m.get("max"),
+                   m.get("cv_pct"), m.get("baseline"), m.get("change_pct"), " ".join(map(str, m.get("samples", []))),
+                   test.get("method"), m.get("count"), m.get("mean"), m.get("stddev"), phase, test["status"],
+                   follow.get("triggers", {}).get(test["id"]), test.get("reason"), follow.get("source_id"))
+            writer.writerow(map(_csv_cell, row))
     return "\ufeff" + output.getvalue()
 
 
@@ -574,6 +679,7 @@ def _ats_markdown(data):
         lines += ["", "## 逐例结果", "", ATS_METHOD, ""]
         lines.extend(_ats_markdown_table(tuple(ATS_CASE_FIELDS.values()), _ats_case_rows(ats)))
     lines += ["", "## 运行环境与证据", "",
+              *(f"- {e(label)}　{e(value)}" for label, value in _cpu_scope(info)),
               f'- 系统　{info.get("os", "—")} {info.get("os_version", "")} · Linux {info.get("kernel", "—")}',
               f'- 内核 ISA　`{info.get("isa", "—")}`',
               f'- 测试程序编译器　{ats.get("compiler", "—")}',
@@ -583,6 +689,31 @@ def _ats_markdown(data):
               f'- 运行脚本 SHA-256　`{ats.get("runner_sha256", "—")}`',
               f'- 原始证据清单 SHA-256　`{board["evidence_sha256"]}`', ""]
     return "\n".join(lines)
+
+
+def _md_cell(text):
+    return " ".join(e(text).replace("|", "&#124;").splitlines())
+
+
+def _markdown_retest(board):
+    follow = board.get("retest")
+    if not follow:
+        return []
+    lines = [f'### 补测对照 · {STATES[follow["status"]]}', "", _md_cell(_retest_context(follow)), ""]
+    if follow.get("reason") or not follow.get("tests"):
+        lines += [_md_cell(follow.get("reason") or "未收到补测结果"), ""]
+    checks = list(_comparisons(board))
+    if checks:
+        lines += ["| 项目 | 首轮 | 补测 | 触发原因 | 补测说明 |", "|---|---|---|---|---|"]
+        for key, first, second, trigger in checks:
+            label = second.get("label") or first.get("label", key)
+            lines.append(f'| {_md_cell(label)} | {STATES.get(first.get("status"), "—")} | '
+                         f'{STATES[second.get("status", "NOT_RUN")]} | {_md_cell(trigger)} | '
+                         f'{_md_cell(second.get("reason") or "—")} |')
+        lines.append("")
+    if follow.get("source_evidence_sha256"):
+        lines += [f'首轮证据清单 SHA-256　{_md_cell(follow["source_evidence_sha256"])}', ""]
+    return lines
 
 
 def markdown_report(data):
@@ -617,19 +748,28 @@ def markdown_report(data):
                       f'{info.get("compiler", "—")} {info.get("compiler_version", "")} · '
                       f'{params.get("samples", "—")} 轮 · {params.get("workers", "—")} 线程'),
                       "", f'内核 ISA \x60{info.get("isa", "—")}\x60', ""]
+            if scope := _cpu_scope(info):
+                lines += [*(f"- {e(k)}　{e(v)}" for k, v in scope), ""]
             if params:
                 lines += [(f'单数组 {params["memory_mib"]} MiB · 临时文件 {params["file_mib"]} MiB · '
                           f'文件系统 {board["observations"].get("filesystem", "—")}'), ""]
-        if metrics(board):
-            lines += ["| 指标 | 中位数 | 单位 | 逐轮值 | 变异系数 | 相对基线 |", "|---|---:|---|---|---:|---:|"]
-            for m in metrics(board).values():
+        measurements = list(_measurements(board))
+        if measurements:
+            lines += ["| 阶段 | 指标 | 单位 | 轮数 | 中位数 | 平均值 | 总体标准差 | 最小 – 最大 | 变异系数 | 相对基线 | 逐轮值 |",
+                      "|---|---|---|---:|---:|---:|---:|---|---:|---:|---|"]
+            for phase, _, m in measurements:
                 cv = fmt(m["cv_pct"]) + "%" if m["cv_pct"] is not None else "—"
                 change = f'{m["change_pct"]:+.2f}%' if "change_pct" in m else "—"
-                lines.append(f'| {m["label"]} | {fmt(m["median"])} | {m["unit"]} | '
-                             f'{" / ".join(fmt(v) for v in m["samples"])} | {cv} | {change} |')
+                label = "首轮" if phase == "initial" else "补测"
+                span = f'{fmt(m["min"])} – {fmt(m["max"])}' if m["count"] > 1 else "—"
+                lines.append(f'| {label} | {_md_cell(m["label"])} | {_md_cell(m["unit"])} | {m["count"]} | '
+                             f'{fmt(m["median"])} | {fmt(m["mean"])} | {fmt(m["stddev"])} | {span} | '
+                             f'{cv} | {change} | {" / ".join(fmt(v) for v in m["samples"])} |')
             lines += ["", "基于 STREAM 的带宽测试采用 -O3 单线程，未核验正式提交条件。CoreMark 使用 -O2。", ""]
+        lines += _markdown_retest(board)
         if board["tests"]:
-            lines += ["| 维度 | Linux 测试 | 状态 | 方法或原因 |", "|---|---|---|---|"]
+            label = "首轮 Linux 测试" if board.get("retest") else "Linux 测试"
+            lines += [f"| 维度 | {label} | 状态 | 方法或原因 |", "|---|---|---|---|"]
             for test in board["tests"]:
                 lines.append(f'| {test["category"]} | {test["label"]} | {STATES[test["status"]]} | '
                              f'{test["reason"] or test["method"]} |')

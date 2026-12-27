@@ -17,6 +17,24 @@ item vendor "$(field mvendorid)"
 item marchid "$(field marchid)"
 item cores "$(grep -c '^processor' /proc/cpuinfo)"
 item available_cores "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)"
+# Keep kernel CPU lists separate from nproc, which can also reflect a quota.
+awk 'NR==1 && length($0)<=1024 && /^[0-9,-]+$/ {print "RVP:cpu_online=" $0}' \
+    /sys/devices/system/cpu/online 2>/dev/null
+awk '$1=="Cpus_allowed_list:" && length($2)<=1024 && $2~/^[0-9,-]+$/ {print "RVP:cpu_allowed=" $2}' \
+    /proc/self/status 2>/dev/null
+awk -F: '
+    BEGIN {cpu=""; printf "RVP:cpu_marchids="}
+    /^[[:space:]]*processor[[:space:]]*:/ {cpu=$2; gsub(/[[:space:]]/, "", cpu)}
+    /^[[:space:]]*marchid[[:space:]]*:/ {
+        id=$2; gsub(/[[:space:]]/, "", id)
+        if (cpu~/^[0-9]+$/ && length(cpu)<=4 && id~/^0x[0-9a-fA-F]+$/ && length(id)<=18) {
+            if (++n>4096) {printf "overflow"; exit}
+            printf "%s:%s ", cpu, id
+        }
+        cpu=""
+    }
+    END {print ""}
+' /proc/cpuinfo 2>/dev/null
 item memory_kib "$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
 item free_kib "$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
 item load1 "$(awk '{print $1}' /proc/loadavg)"
